@@ -26,7 +26,7 @@ The overlay shows a color-coded overview of the active conversation. Tiles scale
 | `=` | Apply global masks each run (off by default). Turning it off keeps the selections saved. |
 | `Esc` | Clear filters, go back, or close |
 
-At the start of each run, the stencil takes a snapshot of branch masks and, if enabled, applies global masks to history already on the branch. New prompts and tool results pass through. Changes wait until the next run, including changes made during tool calls, retries, or queued follow-ups. Recovery restores branch masks; use `!` and the legend letter to change a global mask. Nothing is erased from session history.
+At the start of each run, the stencil takes a snapshot of branch masks and, if enabled, applies global masks to history already on the branch. New prompts and tool results pass through. Changes wait until the next run, including changes made during tool calls, retries, or queued follow-ups. Context hides everything the stencil masks; Recovery shows those entries and marks each as branch, global, or both. Shift in Recovery removes the branch mask only. Use `!` and the legend letter to change a global mask. Nothing is erased from session history.
 
 ### Filtering by kind
 

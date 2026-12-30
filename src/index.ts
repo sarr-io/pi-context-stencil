@@ -19,6 +19,8 @@ const roles = { system: "s", user: "u", assistant: "a", toolResult: "r", bashExe
 const parts = { thinking: "h", toolCall: "t", image: "i" } as const;
 const project = (p: SessionProjection) => p.entries.flatMap(({ sourceEntry, messages }) => messages.map((message) => ({ id: sourceEntry.id, message })));
 const latest = (branch: SessionEntry[]) => branch.findLast((entry): entry is CustomEntry<Masks> => entry.type === "custom" && entry.customType === name)?.data ?? {};
+const effective = (branch: SessionEntry[], masks: Masks, { kinds, applyEveryRun }: Config): Masks =>
+	applyEveryRun && kinds.length ? Object.fromEntries(branch.map(({ id }) => [id, [...(masks[id] ?? []), ...kinds]])) : masks;
 const messageKey = (message: Message) => JSON.stringify([message.role, message.timestamp, message.role === "toolResult" ? message.toolCallId : message.role === "assistant" ? message.responseId : null]);
 const clean = (s: string) => stripVTControlCharacters(s).replace(/[^\P{Cc}\n\t]/gu, "").trim();
 
@@ -54,9 +56,7 @@ export default function (pi: ExtensionAPI) {
 	let active: Masks = {};
 	pi.on("before_agent_start", (_, { sessionManager }) => {
 		const branch = sessionManager.getBranch();
-		active = latest(branch);
-		const { kinds: global, applyEveryRun } = readConfig();
-		if (applyEveryRun && global.length) active = Object.fromEntries(branch.map(({ id }) => [id, active[id] ? [...active[id], ...global] : global]));
+		active = effective(branch, latest(branch), readConfig());
 	});
 	pi.on("agent_settled", () => { active = {}; });
 	pi.on("context_with_system", ({ messages }, { sessionManager }) => {
@@ -102,19 +102,20 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("context", { description: "Inspect and mask conversation context", async handler(_, ctx) {
 		if (ctx.mode !== "tui") return;
 		const blocks = project(ctx.sessionManager.buildSessionProjection()).flatMap(({ id, message }) => preview(id, message));
-		let masks = latest(ctx.sessionManager.getBranch()), config = readConfig();
+		const branch = ctx.sessionManager.getBranch();
+		let masks = latest(branch), config = readConfig();
 		await ctx.ui.custom<void>((tui, theme, _, done) => {
 			const input = new Input({ prompt: "/ ", placeholder: "Find literal text" });
 			const colors = new Map(kinds.map((kind) => [kind, parseColor(legend[kind][1])]));
 			const badge = (kind: Kind, text: string) => theme.style(text, { bg: colors.get(kind), fg: ink });
 			let kind: Kind | undefined, mode: "search" | "global" | undefined, recover = false, top = 0, page = 1;
-			const matching = (filter?: Kind) => {
-				const query = input.getValue().toLowerCase();
-				return blocks.filter((block) => (!filter || block.kind === filter) && Boolean(masks[block.id]?.includes(block.kind)) === recover
+			const matching = (filter = kind) => {
+				const selected = effective(branch, masks, config), query = input.getValue().toLowerCase();
+				return blocks.filter((block) => (!filter || block.kind === filter) && Boolean(selected[block.id]?.includes(block.kind)) === recover
 					&& (!query || block.title.toLowerCase().includes(query) || block.text.toLowerCase().includes(query)));
 			};
 			const menu: Component & Focusable = { focused: false, invalidate() {}, render(width) {
-				const shown = matching(kind), height = tui.terminal.rows;
+				const shown = matching(), height = tui.terminal.rows;
 				const find = mode === "search" || input.getValue(), detail = recover || kind || find;
 				input.focused = menu.focused && mode === "search";
 				const title = `Context Stencil · ${recover ? "Recovery" : "Context"} · ${kind ? legend[kind][0] : "All kinds"} · ${shown.length}/${blocks.length}`;
@@ -128,7 +129,8 @@ export default function (pi: ExtensionAPI) {
 				const min = Math.min(8, width), max = Math.max(min, Math.floor(width / 2));
 				for (const block of shown) {
 					if (detail) {
-						rows.push(`${badge(block.kind, ` ${block.kind.toUpperCase()} `)} ${block.title}`, ...wrapTextWithAnsi(block.text.slice(0, 4096), width).slice(0, 8), "");
+						const sources = recover ? [masks[block.id]?.includes(block.kind) && "branch", config.applyEveryRun && config.kinds.includes(block.kind) && "global"].filter(Boolean) : [];
+						rows.push(`${badge(block.kind, ` ${block.kind.toUpperCase()} `)} ${block.title}${sources.length ? ` [${sources.join(" + ")}]` : ""}`, ...wrapTextWithAnsi(block.text.slice(0, 4096), width).slice(0, 8), "");
 						continue;
 					}
 					const ratio = Math.min(1, Math.log2(1 + block.size / 32) / 9);
@@ -180,7 +182,7 @@ export default function (pi: ExtensionAPI) {
 				else if (key === "pageUp" || key === "pageDown") top += key === "pageUp" ? -page : page;
 				else if (letter === key && letter) { kind = kind === letter ? undefined : letter; top = 0; }
 				else if (letter && (!kind || kind === letter)) {
-					const matches = matching(letter);
+					const matches = matching(letter).filter(({ id }) => !recover || masks[id]?.includes(letter));
 					if (!matches.length) return;
 					const next = { ...masks };
 					for (const id of new Set(matches.map((block) => block.id))) {
