@@ -1,136 +1,116 @@
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
-import { getAgentDir, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionProjection } from "@earendil-works/pi-coding-agent";
-import { type Component, type Focusable, fuzzyMatch, Input, parseColor, parseKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getAgentDir, type CustomEntry, type ExtensionAPI, type SessionEntry, type SessionProjection } from "@earendil-works/pi-coding-agent";
+import { type Component, type Focusable, Input, parseColor, parseKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 type Message = SessionProjection["messages"][number];
-const kinds = {
+const legend = {
 	s: ["System", "#92b9e9"], u: ["User", "#79d3c6"], a: ["Assistant", "#a6d68b"], h: ["Thinking", "#b6a7da"],
 	t: ["Tool call", "#f4bd72"], r: ["Tool result", "#eea18d"], b: ["Bash", "#e5d17c"], x: ["Custom", "#a0cdf3"],
 	n: ["Branch summary", "#e4add8"], c: ["Compaction summary", "#efa2b1"], i: ["Image", "#c7cecb"],
 } as const;
-type Kind = keyof typeof kinds;
-type Clear = { kind: Kind; ids: string[]; time: number };
-const name = "context-window", keys = Object.keys(kinds) as Kind[], ink = parseColor("#18222d");
+type Kind = keyof typeof legend;
+type Masks = Record<string, Kind[]>;
+const name = "context-stencil", kinds = Object.keys(legend) as Kind[], ink = parseColor("#18222d");
 const roles = { system: "s", user: "u", assistant: "a", toolResult: "r", bashExecution: "b", custom: "x", branchSummary: "n", compactionSummary: "c" } as const;
 const parts = { thinking: "h", toolCall: "t", image: "i" } as const;
-const kindOf = (m: Message, type: "text" | keyof typeof parts = "text") => type === "text" ? roles[m.role] : parts[type];
-const configName = (k: Kind) => kinds[k][0].toLowerCase().replaceAll(" ", "-");
-const keyOf = (m: Message) => JSON.stringify([m.role, m.timestamp, m.role === "toolResult" ? m.toolCallId : m.role === "assistant" ? m.responseId : null]);
 const project = (p: SessionProjection) => p.entries.flatMap(({ sourceEntry, messages }) => messages.map((m) => ({ id: sourceEntry.id, m })));
-const cleared = (list: Clear[], k: Kind, id?: string) => id !== undefined && list.some((c) => c.kind === k && c.ids.includes(id));
+const keyOf = (m: Message) => JSON.stringify([m.role, m.timestamp, m.role === "toolResult" ? m.toolCallId : m.role === "assistant" ? m.responseId : null]);
 const clean = (s: string) => stripVTControlCharacters(s).replace(/[^\P{Cc}\n\t]/gu, "").trim();
 
 function preview(id: string, m: Message) {
-	const row = (kind: Kind, text: string, title: string = kinds[kind][0], size = text.length) => ({ id, kind, title: clean(title).replace(/\s+/g, " "), text: clean(text), size });
-	const k = kindOf(m);
+	const k = roles[m.role];
+	const row = (kind: Kind, text: string, title: string = legend[kind][0]) => ({ id, kind, title: clean(title).replace(/\s+/g, " "), text: clean(text) });
 	if (m.role === "system") return [row(k, [typeof m.content === "string" ? m.content : m.content.map((b) => b.text).join("\n"), ...Object.values(m.sections ?? {})].filter(Boolean).join("\n\n"))];
-	if (m.role === "bashExecution") return [row(k, m.output, m.command, m.command.length + m.output.length)];
+	if (m.role === "bashExecution") return [row(k, m.output, m.command)];
 	if (m.role === "branchSummary" || m.role === "compactionSummary") return [row(k, m.summary)];
-	const title = m.role === "toolResult" ? m.toolName : m.role === "custom" ? m.customType : m.role === "assistant" ? m.model : kinds[k][0];
+	const title = m.role === "toolResult" ? m.toolName : m.role === "custom" ? m.customType : m.role === "assistant" ? m.model : undefined;
 	if (typeof m.content === "string") return [row(k, m.content, title)];
 	if (!m.content.length) return [row(k, m.role === "assistant" ? m.errorMessage ?? m.stopReason : "", title)];
-	return m.content.map((b) => row(kindOf(m, b.type), b.type === "text" ? b.text : b.type === "thinking" ? b.redacted ? "[redacted]" : b.thinking
-		: b.type === "toolCall" ? JSON.stringify(b.arguments, null, 2) : b.mimeType, b.type === "toolCall" ? b.name : b.type === "text" ? title : undefined, b.type === "image" ? b.data.length : undefined));
+	return m.content.map((b) => b.type === "text" ? row(k, b.text, title) : b.type === "toolCall" ? row("t", JSON.stringify(b.arguments, null, 2), b.name)
+		: b.type === "thinking" ? row("h", b.redacted ? "[redacted]" : b.thinking) : row("i", b.mimeType));
 }
 
 export default function (pi: ExtensionAPI) {
-	const path = join(getAgentDir(), `${name}.json`), colors = new Map(keys.map((k) => [k, parseColor(kinds[k][1])]));
-	const globalMasks = () => {
-		try { const data = JSON.parse(readFileSync(path, "utf8")) as string[]; return new Set(keys.filter((k) => k !== "u" && data.includes(configName(k)))); }
-		catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; return new Set<Kind>(); }
-	};
-	const latest = (s: ExtensionContext["sessionManager"]) => (s.getBranch().findLast((e): e is CustomEntry<Clear[]> => e.type === "custom" && e.customType === name)?.data ?? []);
+	const resetPath = join(getAgentDir(), `${name}-auto-reset`);
+	const latest = (branch: SessionEntry[]) =>
+		branch.findLast((e): e is CustomEntry<Masks> => e.type === "custom" && e.customType === name)?.data ?? {};
+	let active: Masks = {};
+	pi.on("before_agent_start", (_, { sessionManager }) => {
+		active = latest(sessionManager.getBranch());
+		if (existsSync(resetPath) && Object.keys(active).length) pi.appendEntry(name, active = {});
+	});
+	pi.on("agent_settled", () => { active = {}; });
 	pi.on("context_with_system", ({ messages }, { sessionManager }) => {
-		const global = globalMasks(), local = latest(sessionManager);
-		if (!global.size && !local.length) return;
-		const hidden = (k: Kind, id?: string) => global.has(k) || cleared(local, k, id);
-		const entries = local.length ? project(sessionManager.buildSessionProjection()) : [];
-		const index = Map.groupBy(entries, ({ m }) => keyOf(m)), dropped = new Set<string>();
-		const systems = entries.flatMap(({ id, m }) => m.role === "system" ? [hidden("s", id) ? { ...m, content: "", sections: undefined } : m] : []);
-		const folded = local.some((c) => c.kind === "s") && systems.length > 1 && !messages.slice(1).some((m) => m.role === "system") ? getCurrentSystemMessage(systems) : undefined;
+		if (!Object.keys(active).length) return;
+		const entries = project(sessionManager.buildSessionProjection()), index = Map.groupBy(entries, ({ m }) => keyOf(m));
+		const dropped = new Set<string>(), systems = entries.filter(({ m }) => m.role === "system");
+		const folded = systems.length > 1 && systems.some(({ id }) => active[id]?.includes("s")) && !messages.slice(1).some((m) => m.role === "system")
+			? getCurrentSystemMessage(systems.map(({ id, m }) => active[id]?.includes("s") ? { ...m, content: "", sections: undefined } : m)) : undefined;
 		return { messages: messages.flatMap((m, i): Message[] => {
-			const queue = index.get(keyOf(m));
-			const exact = queue && queue.length > 1 ? queue.findIndex((e) => JSON.stringify(e.m) === JSON.stringify(m)) : 0;
-			const id = queue?.splice(Math.max(0, exact), 1)[0]?.id, k = kindOf(m);
-			if (m.role === "system") return [i === 0 && folded && !global.has("s") ? { ...m, content: folded.content, sections: folded.sections } : hidden(k, id) ? { ...m, content: "", sections: undefined } : m];
-			if (m.role === "toolResult" && (global.has("t") || dropped.has(m.toolCallId))) return [];
-			if (!("content" in m) || !Array.isArray(m.content) || !m.content.length) return hidden(k, id) ? [] : [m];
+			const queue = index.get(keyOf(m)), match = queue && queue.length > 1 ? queue.findIndex((e) => JSON.stringify(e.m) === JSON.stringify(m)) : 0;
+			const id = match >= 0 ? queue?.splice(match, 1)[0]?.id : undefined, mask = id ? active[id] : undefined, k = roles[m.role];
+			if (m.role === "system") return [i === 0 && folded ? { ...m, content: folded.content, sections: folded.sections } : mask?.includes(k) ? { ...m, content: "", sections: undefined } : m];
+			if (m.role === "toolResult" && dropped.delete(m.toolCallId)) return [];
+			if (!("content" in m) || !Array.isArray(m.content) || !m.content.length) return mask?.includes(k) ? [] : [m];
 			const content = m.content.filter((b) => {
-				const drop = hidden(kindOf(m, b.type), id);
-				if (b.type === "toolCall") drop ? dropped.add(b.id) : dropped.delete(b.id);
-				return !drop;
+				const hidden = mask?.includes(b.type === "text" ? k : parts[b.type]);
+				if (b.type === "toolCall") hidden ? dropped.add(b.id) : dropped.delete(b.id);
+				return !hidden;
 			});
-			return content.length ? [content.length === m.content.length ? m : { ...m, content } as Message] : [];
+			return content.length === m.content.length ? [m] : content.length ? [{ ...m, content } as Message] : [];
 		}) };
 	});
-	pi.on("cache_warming_decision", (_, ctx) => globalMasks().size || latest(ctx.sessionManager).length ? { action: "stop" } : undefined);
 
 	pi.registerCommand("context", { description: "Inspect and mask conversation context", async handler(_, ctx) {
 		if (ctx.mode !== "tui") return;
 		const blocks = project(ctx.sessionManager.buildSessionProjection()).flatMap(({ id, m }) => preview(id, m));
-		let local = latest(ctx.sessionManager), global = globalMasks();
-		const save = (next: Clear[]) => { pi.appendEntry(name, next); local = next; };
+		let masks = latest(ctx.sessionManager.getBranch());
 		await ctx.ui.custom<void>((tui, theme, _, done) => {
-			const input = new Input({ prompt: "/ ", placeholder: "Fuzzy search" });
-			let kind: Kind | undefined, mode: "search" | "recover" | "global" | undefined, top = Infinity, page = 1, selected = 0;
-			const badge = (k: Kind, s: string) => theme.style(s, { bg: colors.get(k), fg: ink });
-			const move = (n: number) => { if (mode === "recover") selected = Math.max(0, Math.min(selected + n, local.length - 1)); else top += n; tui.requestRender(); };
+			const input = new Input({ prompt: "/ ", placeholder: "Find literal text" }), colors = new Map(kinds.map((k) => [k, parseColor(legend[k][1])]));
+			const badge = (k: Kind, text: string) => theme.style(text, { bg: colors.get(k), fg: ink });
+			let kind: Kind | undefined, recover = false, search = false, top = 0, page = 1;
+			const matching = (filter?: Kind) => blocks.filter(({ id, kind: k, title, text }) => (!filter || k === filter)
+				&& Boolean(masks[id]?.includes(k)) === recover && `${title}\n${text}`.toLowerCase().includes(input.getValue().toLowerCase()));
 			const menu: Component & Focusable = { focused: false, invalidate() {}, render(w) {
-				const query = input.getValue().trim(), detail = kind || query || mode === "search", recover = mode === "recover";
-				const shown = blocks.filter((b) => (!kind || kind === b.kind) && !global.has(b.kind) && !cleared(local, b.kind, b.id) && (!query || fuzzyMatch(query, `${b.title}\n${b.text}`).matches));
-				input.focused = menu.focused && mode === "search";
-				const title = recover ? `Recover · ${local.length}` : `${mode === "global" ? "Global masks" : kind ? kinds[kind][0] : detail ? "Search" : "Overview"} · ${shown.length}/${blocks.length}`;
-				const head = [theme.fg("accent", `Context Stencil · ${title}`), ...(!recover && (input.focused || query) ? input.render(w) : [])];
-				const legend = keys.filter((k) => mode !== "global" || k !== "u").map((k) => badge(k, ` ${k}${mode === "global" ? "" : `/${k.toUpperCase()}`} ${kinds[k][0]}${global.has(k) ? "*" : ""} `)).join(" ");
-				const help = recover ? "↑↓ / wheel select · Enter restore · Esc back" : mode === "global" ? "Press a kind to toggle · * global on · Esc back" : mode === "search" ? "Enter keep query · Esc overview" : "Lowercase filter · uppercase clear · / search · Tab recover · ! global · Esc back/close";
-				const h = tui.terminal.rows, foot = wrapTextWithAnsi(recover || mode === "search" ? help : `${legend}\n${help}`, w).slice(-Math.max(1, h - head.length - 1));
-				const gap = h > head.length + foot.length + 1 ? [""] : [];
-				page = Math.max(1, h - head.length - foot.length - gap.length);
-				const rows = recover ? local.map((c, i) => `${i === selected ? "›" : " "} ${badge(c.kind, kinds[c.kind][0])} · ${c.ids.length} entries · ${new Date(c.time).toLocaleString()}`)
-					: detail ? shown.flatMap((b) => [`${badge(b.kind, ` ${b.kind.toUpperCase()} `)} ${b.title}`, ...wrapTextWithAnsi(b.text.slice(0, 4096), w).slice(0, 8), ""]) : [];
-				if (!recover && !detail) {
-					let used = 0;
-					for (const b of shown) {
-						const width = Math.min(w, Math.round(8 + Math.max(0, w / 2 - 8) * Math.min(1, Math.log2(1 + b.size / 32) / 9)));
-						if (!used || used + width + 1 > w) { rows.push(""); used = 0; }
-						const text = `${b.kind.toUpperCase()} ${(b.text.slice(0, 512) || b.title).replace(/\s+/g, " ")}`;
-						rows[rows.length - 1] += (used ? " " : "") + badge(b.kind, truncateToWidth(text, width, "", true));
-						used += width + Number(used > 0);
-					}
-				}
-				if (!rows.length) rows.push(recover ? "No masks to recover." : "No matching blocks.");
-				if (recover) top = Math.min(selected, Math.max(top, selected - page + 1));
+				const shown = matching(kind), detail = recover || kind || search || input.getValue(), h = tui.terminal.rows;
+				input.focused = menu.focused && search;
+				const head = [theme.fg("accent", `Context Stencil · ${recover ? "Recovery" : "Context"} · ${kind ? legend[kind][0] : "All kinds"} · ${shown.length}/${blocks.length}`), ...(search || input.getValue() ? input.render(w) : [])];
+				const keys = kinds.map((k) => badge(k, ` ${k}/${k.toUpperCase()} ${legend[k][0]} `)).join(" ");
+				const help = `Lowercase filter · Shift ${recover ? "recover" : "mask"} · / find · Tab ${recover ? "context" : "recovery"} · Esc back\n! Auto-reset before next run: ${existsSync(resetPath) ? "on" : "off"}`;
+				const foot = wrapTextWithAnsi(`${keys}\n${help}`, w).slice(-Math.max(1, h - head.length - 1));
+				const width = Math.min(30, w), columns = Math.max(1, Math.floor((w + 1) / (width + 1)));
+				const rows = detail ? shown.flatMap(({ kind: k, title, text }) => [`${badge(k, ` ${k.toUpperCase()} `)} ${title}`, ...wrapTextWithAnsi(text.slice(0, 4096), w).slice(0, 8), ""])
+					: shown.reduce<string[]>((rows, { kind: k, title, text }, i) => {
+						const cell = badge(k, truncateToWidth(` ${k.toUpperCase()} ${text.replace(/\s+/g, " ") || title}`, width, "", true));
+						if (i % columns) rows[rows.length - 1] += ` ${cell}`; else rows.push(cell);
+						return rows;
+					}, []);
+				page = Math.max(1, h - head.length - foot.length - 1);
 				top = Math.max(0, Math.min(top, rows.length - page));
 				const body = rows.slice(top, top + page);
-				return [...head, ...body, ...Array(page - body.length).fill(""), ...gap, ...foot].slice(0, h).map((s) => truncateToWidth(s, w, ""));
-			}, handleMouse(e) { if (e.type === "wheel" && e.wheelDelta) { move(e.wheelDelta); return { handled: true }; } }, handleInput(data) {
-				const key = parseKey(data), k = keys.find((k) => k === key?.replace(/^shift\+/, "").toLowerCase());
+				return [...head, ...(body.length ? body : ["No matching blocks."]), ...Array(page - Math.max(1, body.length) + 1).fill(""), ...foot].slice(0, h).map((s) => truncateToWidth(s, w, "", true));
+			}, handleMouse(e) { if (e.type === "wheel" && e.wheelDelta) { top += e.wheelDelta; tui.requestRender(); return { handled: true }; } }, handleInput(data) {
+				const key = parseKey(data), k = kinds.find((k) => k === key?.replace(/^shift\+/, "").toLowerCase());
 				if (key === "ctrl+c") return done();
-				if (key === "up" || key === "down" || key === "pageUp" || key === "pageDown") return move(key === "up" ? -1 : key === "down" ? 1 : key === "pageUp" ? -page : page);
-				if (key === "escape") {
-					if (mode === "recover" || mode === "global") mode = undefined;
-					else if (mode || kind || input.getValue()) { mode = kind = undefined; input.setValue(""); } else return done();
-					top = kind || input.getValue() ? 0 : Infinity;
-				} else if (key === "tab") { mode = mode === "recover" ? undefined : "recover"; selected = 0; top = mode || kind || input.getValue() ? 0 : Infinity; }
-				else if (mode === "recover") { if (key === "enter" && local[selected]) { save(local.filter((_, i) => i !== selected)); return move(0); } }
-				else if (mode === "search") { if (key === "enter") mode = undefined; else { input.handleInput(data); top = 0; } }
-				else if (mode === "global") {
-					if (!k || k === "u") return;
-					try {
-						const next = globalMasks(), pending = `${path}.${process.pid}`;
-						if (!next.delete(k)) next.add(k);
-						writeFileSync(pending, `${JSON.stringify([...next].map(configName))}\n`, { mode: 0o600 });
-						renameSync(pending, path); global = next; mode = undefined;
-					} catch (err) { ctx.ui.notify(String(err), "error"); }
-				} else if (key === "/") { mode = "search"; top = 0; }
-				else if (key === "!" || key === "shift+1") mode = "global";
-				else if (k === key && k) { kind = k; top = 0; }
-				else if (k) {
-					const ids = [...new Set(blocks.filter((b) => b.kind === k && !cleared(local, k, b.id)).map((b) => b.id))];
-					if (ids.length) save([{ kind: k, ids, time: Date.now() }, ...local]);
+				if (["up", "down", "pageUp", "pageDown"].includes(key ?? "")) top += key === "up" ? -1 : key === "down" ? 1 : key === "pageUp" ? -page : page;
+				else if (search) { if (key === "enter" || key === "escape") search = false; else input.handleInput(data); top = 0; }
+				else if (key === "escape") { if (kind || input.getValue()) { kind = undefined; input.setValue(""); } else if (recover) recover = false; else return done(); top = 0; }
+				else if (key === "tab") { recover = !recover; top = 0; }
+				else if (key === "/") search = true;
+				else if (key === "!" || key === "shift+1") {
+					try { if (existsSync(resetPath)) rmSync(resetPath, { force: true }); else writeFileSync(resetPath, "", { mode: 0o600 }); }
+					catch (err) { ctx.ui.notify(String(err), "error"); }
+				} else if (k && key === k) { kind = kind === k ? undefined : k; top = 0; }
+				else if (k && (!kind || kind === k)) {
+					const ids = new Set(matching(k).map((b) => b.id)), next = { ...masks };
+					for (const id of ids) {
+						const remaining = recover ? next[id].filter((kind) => kind !== k) : [...(next[id] ?? []), k];
+						if (remaining.length) next[id] = remaining; else delete next[id];
+					}
+					if (ids.size) pi.appendEntry(name, masks = next);
 				}
 				tui.requestRender();
 			} };
