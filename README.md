@@ -12,7 +12,7 @@ Open Pi and run `/context`. For a local checkout, run `pi install .` from the re
 
 ## Usage
 
-The overlay shows a color-coded overview of the active conversation, including system prompts, tool calls and results, thinking, images, and summaries.
+The overlay shows a color-coded overview of the active conversation. Tiles scale with the amount of content they represent, up to half the terminal width.
 
 ![Context overview](docs/screenshots/overview.png)
 
@@ -22,10 +22,11 @@ The overlay shows a color-coded overview of the active conversation, including s
 | `Shift` + legend key | Mask matching entries in Context, or restore them in Recovery |
 | `/` | Find a literal substring in titles or text (case-insensitive). Press Enter to keep the query and use the legend keys. The kind filter stays active. |
 | `Tab` | Switch between Context and Recovery, with the same filters and legend |
-| `!` | Toggle auto-reset globally (off by default). When on, Pi clears the active branch’s masks before each new run. |
+| `!` then a legend letter | Toggle a saved global mask for that kind. An asterisk marks selected kinds. |
+| `=` | Apply global masks each run (off by default). Turning it off keeps the selections saved. |
 | `Esc` | Clear filters, go back, or close |
 
-Masks target only existing entries on the current branch. Edits made mid-run take effect at the next run, never halfway through tool calls, retries, or queued follow-ups. The stencil filters the copy sent to the model; it does not erase history or retract content already sent.
+At the start of each run, the stencil takes a snapshot of branch masks and, if enabled, applies global masks to history already on the branch. New prompts and tool results pass through. Changes wait until the next run, including changes made during tool calls, retries, or queued follow-ups. Recovery restores branch masks; use `!` and the legend letter to change a global mask. Nothing is erased from session history.
 
 ### Filtering by kind
 
@@ -37,7 +38,7 @@ Masks target only existing entries on the current branch. Edits made mid-run tak
 
 ### Recovery
 
-![Recovery filtered to masked tool calls, with auto-reset on](docs/screenshots/recovery.png)
+![Recovery filtered to masked tool calls, with two global kinds selected and application enabled](docs/screenshots/recovery.png)
 
 ## Development
 
